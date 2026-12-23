@@ -53,7 +53,7 @@ pub mod options {
     }
 
     #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[serde(default, deny_unknown_fields)]
     #[allow(clippy::struct_excessive_bools)]
     pub struct ContextOptions {
         pub query: Option<String>,
@@ -76,6 +76,9 @@ pub mod options {
         pub inspect_index_status: bool,
         pub trace: bool,
         pub prefer_symbol: bool,
+        /// Rule layer applied after fusion. Absent keeps `code`, the historical behavior.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub ranking: Option<RankingPolicy>,
         /// Temporary filter over indexed files; does not alter workspace selection.
         #[serde(default)]
         pub filter: QueryFilter,
@@ -167,6 +170,7 @@ pub mod options {
                 inspect_index_status: false,
                 trace: false,
                 prefer_symbol: false,
+                ranking: None,
                 filter: QueryFilter::default(),
                 globs: Vec::new(),
                 insensitive_globs: Vec::new(),
@@ -200,6 +204,23 @@ pub mod options {
         /// Direct queries check disk freshness. Resident queries wait for indexing
         /// of delivered watcher events; later OS notifications need another refresh.
         Wait,
+        Off,
+    }
+
+    /// Which rule layer re-orders fused candidates.
+    ///
+    /// The rules are tuned for code search: path affinity, symbol and definition
+    /// bonuses, path-role penalties and same-file diversity. On a corpus whose
+    /// file names are not source paths they inject an uncalibrated name prior
+    /// instead, so a caller that does its own fusion needs a way to opt out.
+    #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum RankingPolicy {
+        /// The code-search rules. The default, and the only behavior before this
+        /// option existed.
+        #[default]
+        Code,
+        /// No rule layer: results stay in fused order, renumbered from one.
         Off,
     }
 
@@ -368,7 +389,15 @@ pub mod result {
         pub route_id: String,
         pub query: String,
         pub found: bool,
+        /// One-based position within this route, absent when the route missed.
         pub rank: Option<usize>,
+        /// This route's raw score, absent when the route missed.
+        ///
+        /// **The direction depends on `path`, and the two are opposite.** A vector
+        /// route reports a *distance*: smaller is better, and `1.0 - score` is the
+        /// comparable similarity. An `fts` route reports *BM25*: larger is better.
+        /// Treating both as one direction silently inverts that channel rather
+        /// than failing, so a caller fusing routes must branch on `path`.
         pub score: Option<f64>,
         pub forced: bool,
         pub reason: Option<String>,

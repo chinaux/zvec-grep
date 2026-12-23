@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     api::context::{
-        options::QueryFilter,
+        options::{QueryFilter, RankingPolicy},
         result::{ContentRange, SearchRankingTrace},
     },
     domain::{ContentKind, EntityMetadata, FileId, Range, SymbolType},
@@ -32,8 +32,11 @@ pub(super) struct GroupSelection {
 
 /// Internal policy values also provide a fixed-pool ablation seam for tests.
 #[derive(Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
 struct Policy {
     name: &'static str,
+    /// Whether the rule layer runs at all. `false` leaves the fused order untouched.
+    rules: bool,
     path_weight: f64,
     weak_names: bool,
     definition_intent: bool,
@@ -45,6 +48,7 @@ struct Policy {
 impl Policy {
     const CURRENT: Self = Self {
         name: "code-rules",
+        rules: true,
         path_weight: 0.35,
         weak_names: true,
         definition_intent: true,
@@ -56,6 +60,7 @@ impl Policy {
     #[cfg(test)]
     const BASELINE: Self = Self {
         name: "code-rules-baseline",
+        rules: true,
         path_weight: 0.0,
         weak_names: false,
         definition_intent: false,
@@ -63,6 +68,28 @@ impl Policy {
         bonus_cap: 0.50,
         anchored_functions: false,
     };
+
+    /// No rule layer. Zeroed knobs alone are not enough: `score_code` still
+    /// multiplies by the path-role factor and `select` still applies same-file
+    /// diversity, so an "off" policy has to skip the code path entirely rather
+    /// than run it with every weight at zero.
+    const NONE: Self = Self {
+        name: "off",
+        rules: false,
+        path_weight: 0.0,
+        weak_names: false,
+        definition_intent: false,
+        support_weight: 0.0,
+        bonus_cap: 0.0,
+        anchored_functions: false,
+    };
+
+    const fn from_api(ranking: RankingPolicy) -> Self {
+        match ranking {
+            RankingPolicy::Code => Self::CURRENT,
+            RankingPolicy::Off => Self::NONE,
+        }
+    }
 }
 
 struct Scored {
@@ -131,6 +158,7 @@ pub(super) fn rank(
     filter: &QueryFilter,
     maximum_rrf: f64,
     selection: GroupSelection,
+    ranking: RankingPolicy,
     observation: Option<&mut StageTraceCollector>,
 ) -> Vec<SearchHit> {
     rank_with_policy(
@@ -139,7 +167,7 @@ pub(super) fn rank(
         filter,
         maximum_rrf,
         selection,
-        Policy::CURRENT,
+        Policy::from_api(ranking),
         observation,
     )
 }
@@ -161,12 +189,17 @@ fn rank_with_policy(
     } else {
         result_count
     };
-    let code_ranks: Vec<_> = hits
-        .iter()
-        .take(slot_count)
-        .enumerate()
-        .filter_map(|(index, hit)| is_code(hit).then_some(index + 1))
-        .collect();
+    // With the rules off there are no code positions to fill, so every hit stays
+    // where fusion put it and the pass below only renumbers ranks.
+    let code_ranks: Vec<_> = if policy.rules {
+        hits.iter()
+            .take(slot_count)
+            .enumerate()
+            .filter_map(|(index, hit)| is_code(hit).then_some(index + 1))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     // Only the visible positions are fixed. Any recalled code hit can fill them.
     let mut ranked_code = Vec::new();

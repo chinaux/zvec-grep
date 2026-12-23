@@ -166,6 +166,7 @@ pub(crate) async fn context_from_index(
                     limit: Some(limit),
                     trace: options.trace,
                     prefer_symbol: options.prefer_symbol,
+                    ranking: options.ranking.unwrap_or_default(),
                     retain_covered_hits: groups.len() > 1,
                     filter: options.filter.clone(),
                 },

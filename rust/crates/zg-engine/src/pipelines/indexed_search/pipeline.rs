@@ -11,7 +11,10 @@ use async_trait::async_trait;
 use crate::{
     EngineError,
     api::context::{
-        options::{ContextRoute as SearchRoute, ContextRouteMode as SearchRouteMode, QueryFilter},
+        options::{
+            ContextRoute as SearchRoute, ContextRouteMode as SearchRouteMode, QueryFilter,
+            RankingPolicy,
+        },
         result::{
             ContentRange, MatchedBy, SearchFinalTrace, SearchFusionTrace, SearchHitTrace,
             SearchRecallTrace, TimingEntry,
@@ -47,6 +50,8 @@ pub(crate) struct SearchPlan {
     pub retain_covered_hits: bool,
     pub trace: bool,
     pub prefer_symbol: bool,
+    /// Rule layer applied after fusion; `Code` is the historical behavior.
+    pub ranking: RankingPolicy,
     pub filter: QueryFilter,
 }
 
@@ -280,16 +285,14 @@ async fn search_with_stage_trace(
         observation.loaded(&hits);
     }
     let ranking_started = Instant::now();
-    let maximum_rrf = build_recall_routes(&routes, filter.as_ref(), plan.prefer_symbol)
-        .iter()
-        .map(|_| 1.0 / (RRF_K + 1.0))
-        .sum();
+    let maximum_rrf = maximum_rrf_score(&routes, filter.as_ref(), plan.prefer_symbol);
     let hits = super::ranking::rank(
         hits,
         &routes,
         &plan.filter,
         maximum_rrf,
         selection,
+        plan.ranking,
         observation.as_mut(),
     );
     let ranking_duration = ranking_started.elapsed();
@@ -450,6 +453,18 @@ fn collect_adaptive_recall(
         }
         depth = (depth * RECALL_GROWTH_FACTOR).min(RECALL_MAX_DEPTH);
     }
+}
+
+/// The ceiling of the reciprocal-rank fusion score, used to normalize it to one.
+fn maximum_rrf_score(
+    routes: &[ResolvedSearchRoute],
+    filter: Option<&StorageSearchFilter>,
+    prefer_symbol: bool,
+) -> f64 {
+    build_recall_routes(routes, filter, prefer_symbol)
+        .iter()
+        .map(|_| 1.0 / (RRF_K + 1.0))
+        .sum()
 }
 
 fn build_recall_routes(
@@ -941,8 +956,8 @@ mod tests {
     };
 
     use super::{
-        MatchedBy, QueryFilter, SearchEmbeddingRuntime, SearchPlan, SearchRoute, SearchRouteMode,
-        SearchStorage, search_workspace_index,
+        MatchedBy, QueryFilter, RankingPolicy, SearchEmbeddingRuntime, SearchPlan, SearchRoute,
+        SearchRouteMode, SearchStorage, search_workspace_index,
     };
 
     struct FixtureModel {
@@ -2607,6 +2622,7 @@ mod tests {
             retain_covered_hits: false,
             trace: true,
             prefer_symbol: false,
+            ranking: RankingPolicy::default(),
             filter: QueryFilter::default(),
         }
     }

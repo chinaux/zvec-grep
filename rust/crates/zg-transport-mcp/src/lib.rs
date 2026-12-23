@@ -43,7 +43,7 @@ use zg_engine::{
             ContextOptions, ContextResult,
             options::{
                 ContextRoute, ContextRouteMode, FileCategory, FileFormat, QueryFilter,
-                RefreshPolicy, SymbolType,
+                RankingPolicy, RefreshPolicy, SymbolType,
             },
         },
         index::{
@@ -960,6 +960,11 @@ pub struct SearchInput {
     /// Include per-hit search trace.
     #[schemars(extend("type" = "boolean"))]
     pub trace: Option<bool>,
+    /// Rule layer applied after fusion. Leave `code` for source trees. Use `off`
+    /// when ranking the routes yourself, or over a corpus whose file paths carry
+    /// no meaning, since the path rules then act as an uncalibrated name prior.
+    #[serde(default)]
+    pub ranking: RankingPolicyInput,
     /// Search now or wait for delivered workspace changes to be indexed.
     /// Resident servers cover watcher notifications received before the refresh
     /// barrier; OS notifications delivered later require a subsequent refresh.
@@ -1526,6 +1531,25 @@ pub enum FreshnessInput {
     WaitForFresh,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RankingPolicyInput {
+    /// The code-search rules: path affinity, symbol and definition bonuses.
+    #[default]
+    Code,
+    /// No rule layer; results stay in fused order.
+    Off,
+}
+
+impl From<RankingPolicyInput> for RankingPolicy {
+    fn from(value: RankingPolicyInput) -> Self {
+        match value {
+            RankingPolicyInput::Code => Self::Code,
+            RankingPolicyInput::Off => Self::Off,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum TimeInput {
@@ -1772,6 +1796,7 @@ impl SearchInput {
             }),
             trace: self.trace.unwrap_or(false),
             prefer_symbol: self.prefer_symbol.unwrap_or(false),
+            ranking: Some(self.ranking.into()),
             filter: QueryFilter {
                 file_types: normalize_types(self.file_types, "fileTypes")?,
                 excluded_file_types: normalize_types(
@@ -2607,17 +2632,73 @@ fn search_result_to_tool_result(reply: &ContextResult, preview: SearchPreview) -
     let mut result = CallToolResult::success(vec![ContentBlock::text(
         search_format::format_search_result(reply, preview),
     )]);
+    // Keep observations out of the agent-visible search text. The caller owns
+    // any aggregation and persistence; the stdio bridge forwards this metadata.
+    let mut metadata = serde_json::Map::new();
     if !reply.stage_traces.is_empty() {
-        // Keep observations out of the agent-visible search text. The caller owns
-        // any aggregation and persistence; the stdio bridge forwards this metadata.
-        let mut metadata = serde_json::Map::new();
         metadata.insert(
             "zg_stage_trace".to_owned(),
             serde_json::json!(reply.stage_traces),
         );
+    }
+    if let Some(scores) = channel_scores(reply) {
+        metadata.insert("zg_channel_scores".to_owned(), scores);
+    }
+    if !metadata.is_empty() {
         result.meta = Some(rmcp::model::MetaObject(metadata));
     }
     result
+}
+
+/// Per-route recall scores for every traced hit, for a caller that re-fuses the
+/// routes itself instead of accepting this server's order.
+///
+/// Delivered as metadata, not as text and not as `structuredContent`: it is
+/// machine input, and either of those would change what every existing client's
+/// model reads and pay tokens on every call. Populated only when the request set
+/// `trace`, because `ContextItem::trace` is, so an untraced response is
+/// byte-identical to the one before this existed.
+fn channel_scores(reply: &ContextResult) -> Option<serde_json::Value> {
+    let items = reply
+        .items
+        .iter()
+        .filter_map(|item| {
+            let trace = item.trace.as_ref()?;
+            Some(serde_json::json!({
+                "rank": item.rank,
+                "path": item.relative_path,
+                "entity_id": item.entity_id,
+                "matched_by": item.matched_by,
+                "score": item.score,
+                "recall": trace
+                    .recall
+                    .iter()
+                    .map(|route| {
+                        serde_json::json!({
+                            "route_id": route.route_id,
+                            "mode": route.path,
+                            "found": route.found,
+                            "rank": route.rank,
+                            // A distance on a vector route and a BM25 score on an
+                            // fts route point in opposite directions, so `mode`
+                            // travels with every score rather than being left to
+                            // the caller to remember.
+                            "score": route.score,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+                "fusion": { "rank": trace.fusion.rank, "score": trace.fusion.score },
+                "ranking": trace.ranking.as_ref().map(|rules| {
+                    serde_json::json!({
+                        "policy": rules.policy,
+                        "score": rules.score,
+                        "rank": rules.rank,
+                    })
+                }),
+            }))
+        })
+        .collect::<Vec<_>>();
+    (!items.is_empty()).then(|| serde_json::Value::Array(items))
 }
 
 #[cfg(test)]
@@ -2633,8 +2714,8 @@ mod tests {
 
     use super::{
         AGENT_TOOL_NAME, FULL_TOOL_NAMES, FreshnessInput, IndexInput, IndexToolRequest,
-        QueryListInput, RgInput, SearchInput, ServerStatusProvider, ServerStatusSnapshot,
-        ZvecGrepMcpServer, error_result,
+        QueryListInput, RankingPolicyInput, RgInput, SearchInput, ServerStatusProvider,
+        ServerStatusSnapshot, ZvecGrepMcpServer, error_result,
     };
 
     struct FixedStatus;
@@ -2702,6 +2783,7 @@ mod tests {
             modified_after: None,
             modified_before: None,
             trace: Some(true),
+            ranking: RankingPolicyInput::default(),
             freshness: FreshnessInput::Eventual,
             auto_update: true,
         }

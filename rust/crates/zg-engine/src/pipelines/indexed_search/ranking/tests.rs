@@ -127,6 +127,16 @@ fn fixture_hit(
 }
 
 fn run(query: &str, hits: Vec<SearchHit>, filter: &QueryFilter, limit: usize) -> Vec<SearchHit> {
+    run_with_policy(query, hits, filter, limit, RankingPolicy::Code)
+}
+
+fn run_with_policy(
+    query: &str,
+    hits: Vec<SearchHit>,
+    filter: &QueryFilter,
+    limit: usize,
+    ranking: RankingPolicy,
+) -> Vec<SearchHit> {
     rank(
         hits,
         &[ResolvedSearchRoute {
@@ -140,6 +150,7 @@ fn run(query: &str, hits: Vec<SearchHit>, filter: &QueryFilter, limit: usize) ->
             limit,
             retain_covered_hits: false,
         },
+        ranking,
         None,
     )
 }
@@ -217,6 +228,7 @@ fn covered_hits_keep_their_original_shortlist_rank_and_score() {
                 limit: 6,
                 retain_covered_hits,
             },
+            RankingPolicy::Code,
             None,
         );
         let covered = &out[0].covered_hits;
@@ -280,6 +292,7 @@ fn covered_methods_keep_their_waivers_but_do_not_block_a_backfill() {
             limit: 3,
             retain_covered_hits: true,
         },
+        RankingPolicy::Code,
         None,
     );
     let ids: Vec<_> = out.iter().map(|item| item.entity.id().as_str()).collect();
@@ -679,6 +692,7 @@ fn fused_literal_routes_keep_the_requested_methods() {
             limit: 3,
             retain_covered_hits: false,
         },
+        RankingPolicy::Code,
         None,
     );
     let mut names: Vec<_> = out.iter().map(|hit| hit.entity.id().as_str()).collect();
@@ -1312,6 +1326,7 @@ fn old_go_scopes_use_the_generic_receiver_from_the_method_signature() {
             &QueryFilter::default(),
             1.0,
             selection,
+            RankingPolicy::Code,
             None,
         );
         let replay = rank(
@@ -1320,6 +1335,7 @@ fn old_go_scopes_use_the_generic_receiver_from_the_method_signature() {
             &QueryFilter::default(),
             1.0,
             selection,
+            RankingPolicy::Code,
             None,
         );
         for (hits, second_method) in [(out, "take"), (replay, "1")] {
@@ -1689,6 +1705,74 @@ fn file_support_requires_independent_definitions_and_is_bounded() {
             .file_support_bonus
             == 0.0
     }));
+}
+
+#[test]
+fn off_policy_keeps_fused_order_and_renumbers_from_one() {
+    assert!(Policy::from_api(RankingPolicy::Code).rules);
+    assert!(!Policy::from_api(RankingPolicy::Off).rules);
+    assert_eq!(Policy::from_api(RankingPolicy::Off).name, "off");
+
+    let fused = || {
+        vec![
+            hit(
+                "reference",
+                1,
+                "plugin.ts",
+                1.0,
+                1,
+                Some(code(SymbolType::Value, "vitest", None)),
+            ),
+            hit(
+                "definition",
+                2,
+                "core.ts",
+                0.9,
+                2,
+                Some(code(SymbolType::Class, "Vitest", None)),
+            ),
+            document("notes", 3, "docs/search.md", 0.8, 3),
+        ]
+    };
+
+    // The code rules promote the definition past the higher-scored reference.
+    let rules = run("Vitest", fused(), &QueryFilter::default(), 3);
+    assert_eq!(rules[0].entity.id().as_str(), "definition");
+    assert!(rules[0].trace.as_ref().expect("trace").ranking.is_some());
+
+    let off = run_with_policy(
+        "Vitest",
+        fused(),
+        &QueryFilter::default(),
+        3,
+        RankingPolicy::Off,
+    );
+    let ids = off
+        .iter()
+        .map(|hit| hit.entity.id().as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["reference", "definition", "notes"]);
+    assert_eq!(
+        off.iter().map(|hit| hit.rank).collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    assert_eq!(
+        off.iter().map(|hit| hit.score).collect::<Vec<_>>(),
+        [1.0, 0.9, 0.8]
+    );
+    for hit in &off {
+        assert!(hit.trace.as_ref().expect("trace").ranking.is_none());
+    }
+
+    let limited = run_with_policy(
+        "Vitest",
+        fused(),
+        &QueryFilter::default(),
+        1,
+        RankingPolicy::Off,
+    );
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].entity.id().as_str(), "reference");
 }
 
 #[test]
